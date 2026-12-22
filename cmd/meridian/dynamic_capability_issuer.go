@@ -11,7 +11,18 @@ import (
 	"time"
 )
 
+func (i *dynamicCapabilityIssuer) forViewer(s *viewerSession) *dynamicCapabilityIssuer {
+	if i == nil || s == nil {
+		return i
+	}
+	clone := *i
+	clone.viewerSession = s.id
+	clone.site.MainVideoStreamMode = mainVideoStreamModeProxy
+	return &clone
+}
+
 type dynamicCapabilityIssuer struct {
+	viewerSession         int64
 	key                   []byte
 	siteID                int64
 	policyRevision        int64
@@ -184,12 +195,16 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 		previousScheme = strings.ToLower(previous.Scheme)
 	}
 	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders)
+	if i.viewerSession != 0 {
+		cacheKey = "viewer:" + strconv.FormatInt(i.viewerSession, 10) + ":" + cacheKey
+	}
 	if token, exists := i.state.reuseCapability(cacheKey, time.Now()); exists {
 		reservation.rollback()
 		i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
 		return i.clientRoute(dynamicRoutePrefix + token), true, nil
 	}
 	claims := dynamicCapabilityClaims{
+		ViewerSession:   i.viewerSession,
 		Version:         dynamicCapabilityVersion,
 		SiteID:          i.siteID,
 		PolicyRevision:  i.policyRevision,
@@ -251,10 +266,14 @@ func (i *dynamicCapabilityIssuer) mintTrustedValidatedWithRequiredHeadersTracked
 	now := time.Now()
 	expiresAt := time.Unix(now.Unix()+i.policy.limits.AbsoluteLifetimeSeconds, 0)
 	cacheKey := trustedCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, claimTarget, template, templateFixed, requiredHeaders)
+	if i.viewerSession != 0 {
+		cacheKey = "viewer:" + strconv.FormatInt(i.viewerSession, 10) + ":" + cacheKey
+	}
 	if token, exists := i.state.reuseCapability(cacheKey, now); exists {
 		return i.clientRoute(dynamicRoutePrefix + token), true, nil
 	}
 	claims := dynamicCapabilityClaims{
+		ViewerSession:   i.viewerSession,
 		Version:         dynamicCapabilityVersion,
 		SiteID:          i.siteID,
 		PolicyRevision:  i.policyRevision,

@@ -508,6 +508,7 @@
     if (!appBootstrapped) {
       Router.register('dashboard', renderDashboard);
       Router.register('sites', renderSites);
+      Router.register('viewers', renderViewers);
       Router.register('request-logs', renderRequestLogs);
       Router.register('telegram-report', renderTelegramReport);
       Router.register('settings-tls', renderTLSSettings);

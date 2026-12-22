@@ -160,6 +160,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		dynamicIssuer.configuredTransport = proxyTransport
 	}
 
+	gateway := viewerGateway{pm.database, site, target, inst, policy, configuredHeaders}
 	proxy := &httputil.ReverseProxy{
 		Transport: baseTransport,
 		Rewrite: func(proxyReq *httputil.ProxyRequest) {
@@ -238,9 +239,17 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			dynamicResponse := responseIsDynamic(resp)
 			expectedSource := dynamicResponseExpectedStructuredSource(resp)
 			rewriteRelative := ingressUsesPath(site.IngressMode) && dynamicIssuer != nil
-			if err := rewriteSiteStructuredResponse(resp, site.MainVideoStreamMode == mainVideoStreamModeDirect, dynamicIssuer, dynamicResponse || rewriteRelative, expectedSource); err != nil {
+			viewer := requestViewer(resp.Request)
+			issuer := dynamicIssuer.forViewer(viewer)
+			if err := rewriteSiteStructuredResponse(resp, viewer == nil && site.MainVideoStreamMode == mainVideoStreamModeDirect, issuer, dynamicResponse || rewriteRelative, expectedSource); err != nil {
 				rollbackDynamicResponseAuthorities(resp)
 				return err
+			}
+			if viewer != nil {
+				if err := gateway.sanitize(resp, viewer); err != nil {
+					rollbackDynamicResponseAuthorities(resp)
+					return err
+				}
 			}
 			if dynamicResponse && resp.StatusCode >= http.StatusBadRequest {
 				sanitizeDynamicResourceErrorResponse(resp)
@@ -258,6 +267,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			}
 			stripPanelSessionSetCookies(resp.Header)
 			prefixPathIngressResponse(resp, site.PathPrefix, target.Path)
+			if viewer != nil {
+				return nil
+			}
 			if err := prepareAssetCacheResponse(resp, pm.assetCache, site); err != nil {
 				return err
 			}
@@ -273,7 +285,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			if isClientRequestCancellation(originalRequestContext(r.Context()), err) {
 				return
 			}
-			log.Printf("[%s] proxy error: %v", site.Name, err)
+			if requestViewer(r) == nil {
+				log.Printf("[%s] proxy error: %v", site.Name, err)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":"upstream unavailable"}`))
@@ -370,6 +384,11 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				return
 			}
 		}
+		authorized, proceed := gateway.authorize(w, r, requestCancel)
+		if !proceed {
+			return
+		}
+		r = authorized
 		if isReservedDynamicRoute(r.URL.Path) {
 			var rw http.ResponseWriter
 			if speedLimitBytes > 0 {
@@ -394,7 +413,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			return
 		}
 
-		if site.MainVideoStreamMode == mainVideoStreamModeDirect && isMainVideoStreamRequest(r) {
+		if site.MainVideoStreamMode == mainVideoStreamModeDirect && requestViewer(r) == nil && isMainVideoStreamRequest(r) {
 			directUpstream := target
 			if !isRedirectMode {
 				directUpstream = upstreamTargetForRequest(r, target, playbackTarget)
@@ -421,7 +440,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			return
 		}
 
-		if route, eligible := pingCacheRouteForRequest(r); eligible && inst.pingCache != nil {
+		if route, eligible := pingCacheRouteForRequest(r); requestViewer(r) == nil && eligible && inst.pingCache != nil {
 			r = r.WithContext(context.WithValue(r.Context(), pingCacheRequestContextKey{}, route))
 		}
 		cacheTarget := upstreamTargetForRequest(r, target, playbackTarget)
@@ -432,7 +451,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		if isRedirectMode {
 			cacheTarget = target
 		}
-		if cacheReq := pm.assetCache.request(site, r, assetCacheTargetURL(r, cacheTarget)); cacheReq != nil {
+		if cacheReq := pm.assetCache.request(site, r, assetCacheTargetURL(r, cacheTarget)); cacheReq != nil && requestViewer(r) == nil {
 			if hit, err := pm.assetCache.read(cacheReq, time.Now()); err == nil && hit != nil {
 				var cacheWriter http.ResponseWriter
 				if speedLimitBytes > 0 {
@@ -488,14 +507,14 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		finalProxy := http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
 			proxy.ServeHTTP(responseWriter, request)
 		})
-		if inst.imageCache != nil {
+		if inst.imageCache != nil && requestViewer(r) == nil {
 			finalProxy = http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
 				inst.imageCache.serve(responseWriter, request, cacheTarget, http.HandlerFunc(func(nextWriter http.ResponseWriter, nextRequest *http.Request) {
 					proxy.ServeHTTP(nextWriter, nextRequest)
 				}))
 			})
 		}
-		if inst.progress != nil && inst.progress.ServeHTTP(rw, r, finalProxy) {
+		if requestViewer(r) == nil && inst.progress != nil && inst.progress.ServeHTTP(rw, r, finalProxy) {
 			return
 		}
 		finalProxy.ServeHTTP(rw, r)

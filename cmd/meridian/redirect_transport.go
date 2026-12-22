@@ -687,7 +687,7 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 		manualAuthority := redirectHostKey(locationURL)
 		sameAuthority := sameRedirectAuthority(req.URL, locationURL)
 		unknownAuthority := !sameAuthority && !t.configuredAuthorities[manualAuthority]
-		directMainVideo := t.mainVideoDirect && (mainVideoDirectFallbackTarget(req.Context()) != nil || isMainVideoStreamRequest(req))
+		directMainVideo := t.mainVideoDirect && requestViewer(req) == nil && (mainVideoDirectFallbackTarget(req.Context()) != nil || isMainVideoStreamRequest(req))
 		if directMainVideo && !unknownAuthority && locationURL.User == nil && (locationURL.Scheme == "http" || locationURL.Scheme == "https") {
 			if tracker := backendAddressTrackerFromContext(req.Context()); tracker != nil {
 				tracker.SetURL(locationURL)
@@ -906,7 +906,7 @@ func (t *redirectFollowTransport) roundTripDynamic(req *http.Request, resp *http
 		}
 
 		if t.capabilityIssuer != nil && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
-			route, discoveryErr := t.capabilityIssuer.mint(req.Context(), req.URL, normalized, dynamicDiscoverySourceRedirect)
+			route, discoveryErr := t.capabilityIssuer.forViewer(requestViewer(req)).mint(req.Context(), req.URL, normalized, dynamicDiscoverySourceRedirect)
 			if discoveryErr != nil {
 				return fail(discoveryErr.reasonCode, authority)
 			}

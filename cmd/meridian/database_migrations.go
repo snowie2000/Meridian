@@ -309,6 +309,8 @@ func (d *DB) migrateOnce() error {
 	}{
 		{"playback_target_url", "ALTER TABLE sites ADD COLUMN playback_target_url TEXT NOT NULL DEFAULT ''"},
 		{"playback_mode", "ALTER TABLE sites ADD COLUMN playback_mode TEXT NOT NULL DEFAULT 'direct'"},
+		{"account_mapping_enabled", "ALTER TABLE sites ADD COLUMN account_mapping_enabled INTEGER NOT NULL DEFAULT 0"},
+		{"allow_direct_emby_login", "ALTER TABLE sites ADD COLUMN allow_direct_emby_login INTEGER NOT NULL DEFAULT 0"},
 		{"main_video_stream_mode", "ALTER TABLE sites ADD COLUMN main_video_stream_mode TEXT NOT NULL DEFAULT 'proxy'"},
 		{"primary_line_name", "ALTER TABLE sites ADD COLUMN primary_line_name TEXT NOT NULL DEFAULT '主线路'"},
 		{"failover_targets", "ALTER TABLE sites ADD COLUMN failover_targets TEXT NOT NULL DEFAULT '[]'"},
@@ -524,6 +526,9 @@ func (d *DB) migrateOnce() error {
 		return err
 	}
 
+	if _, err := conn.ExecContext(ctx, viewerSchema); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}

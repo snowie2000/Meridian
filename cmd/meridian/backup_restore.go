@@ -448,6 +448,13 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 		return err
 	}
 	defer tx.Rollback()
+	if exists, err := backupSQLiteColumnExists(tx, "mapped_sessions", "id"); err != nil {
+		return err
+	} else if exists {
+		if _, err := tx.Exec("DELETE FROM mapped_sessions"); err != nil {
+			return err
+		}
+	}
 	rows, err := tx.Query("SELECT id, target_url, upstream_headers FROM sites WHERE upstream_headers <> '' AND upstream_headers <> '[]'")
 	if err != nil {
 		return err

@@ -778,6 +778,10 @@ func (a *App) handleSiteAccounts(w http.ResponseWriter, r *http.Request, siteID 
 			return
 		}
 		if _, err := a.db.db.Exec("DELETE FROM site_accounts WHERE site_id=? AND id=?", siteID, accountID); err != nil {
+			if strings.Contains(err.Error(), "请先关闭账号映射") {
+				a.jsonErr(w, 409, "请先关闭账号映射或添加其他可用账号")
+				return
+			}
 			a.jsonErr(w, 500, "account delete failed")
 			return
 		}

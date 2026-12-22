@@ -13,7 +13,8 @@ import (
 )
 
 type DB struct {
-	db *sql.DB
+	viewers viewerStore
+	db      *sql.DB
 
 	dynamicObservationQueue     chan dynamicObservationCommand
 	dynamicObservationDone      chan struct{}
@@ -34,6 +35,10 @@ func openDB(path string) (*DB, error) {
 	sqlDB.SetMaxOpenConns(1)
 	d := &DB{db: sqlDB}
 	if err := d.migrate(); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+	if err := d.loadViewerPolicies(); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}

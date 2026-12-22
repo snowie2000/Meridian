@@ -258,6 +258,8 @@ func main() {
 	mux.HandleFunc("/api/system/restart", cors(app.authMiddleware(app.handleSystemRestart)))
 	mux.HandleFunc("/api/backup/export", cors(app.authMiddleware(app.handleBackupExport)))
 	mux.HandleFunc("/api/backup/restore", cors(app.authMiddleware(app.handleBackupRestore)))
+	mux.HandleFunc("/api/meridian-accounts", cors(app.authMiddleware(app.handleViewers)))
+	mux.HandleFunc("/api/meridian-accounts/", cors(app.authMiddleware(app.handleViewers)))
 	mux.HandleFunc("/api/sites", cors(app.authMiddleware(app.handleSites)))
 	mux.HandleFunc("/api/sites/reorder", cors(app.authMiddleware(app.handleSiteReorder)))
 	mux.HandleFunc("/api/site-data/export", cors(app.authMiddleware(app.handleSiteDataExport)))

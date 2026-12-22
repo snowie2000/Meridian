@@ -555,6 +555,28 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 		writeDynamicCapabilityUnavailable(w)
 		return
 	}
+	var mapped *viewerSession
+	if claims.ViewerSession != 0 {
+		var encrypted string
+		mapped = &viewerSession{id: claims.ViewerSession}
+		if i.database == nil || i.database.db.QueryRow("SELECT upstream_cipher,device_id FROM mapped_sessions WHERE id=? AND site_id=?", claims.ViewerSession, i.siteID).Scan(&encrypted, &mapped.deviceID) != nil {
+			writeDynamicCapabilityUnavailable(w)
+			return
+		}
+		mapped.upstream, err = decryptSiteAccountSecret(encrypted)
+		if err != nil || mapped.upstream == "" {
+			writeDynamicCapabilityUnavailable(w)
+			return
+		}
+		i = i.forViewer(mapped)
+		ctx, cancelViewer := context.WithCancel(r.Context())
+		defer cancelViewer()
+		r = r.WithContext(ctx)
+		i.database.monitorViewer(ctx, cancelViewer, claims.ViewerSession)
+	} else if policy := i.database.viewerPolicy(i.siteID); policy.Enabled && !policy.Direct {
+		writeDynamicCapabilityUnavailable(w)
+		return
+	}
 	hasTemplateClaims := len(claims.Template) != 0 || len(claims.TemplateFixed) != 0
 	if claims.Kind == dynamicCapabilityKindManifest && hasTemplateClaims || hasTemplateClaims && claims.Source != dynamicDiscoverySourceDASH {
 		writeDynamicCapabilityUnavailable(w)
@@ -675,6 +697,13 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 	outbound.Close = !claims.Trusted
 	if claims.Trusted {
 		outbound.Header = r.Header.Clone()
+		if mapped != nil {
+			stripSensitiveRedirectHeaders(outbound.Header)
+			outbound.Header.Del("X-Api-Key")
+			if redirectHostKey(target) == i.primaryAuthority {
+				outbound.Header.Set("X-Emby-Token", mapped.upstream)
+			}
+		}
 		prepareUpstreamHeadersWithClientIPMode(outbound.Header, r, i.uaPolicy, i.site.ClientIPMode, i.trustedProxies)
 		if redirectHostKey(target) != i.primaryAuthority {
 			outbound.Header = crossAuthorityRedirectHeadersWithClientIPMode(outbound.Header, i.site.ClientIPMode)
@@ -775,6 +804,20 @@ func (i *dynamicCapabilityIssuer) serve(w http.ResponseWriter, r *http.Request) 
 		if dynamicResponseHasPositiveStructuredContentType(resp) || dynamicResponseIsActiveContent(resp) {
 			i.observe(claims.Source, dynamicObservationDecisionDenied, dynamicObservationReasonRequestUnclassified, authority)
 			err = newDynamicProxyError(dynamicObservationReasonRequestUnclassified)
+		}
+	}
+	if mapped != nil && err == nil {
+		scrubViewerHeaders(resp.Header, mapped)
+		if resp.StatusCode == 401 && redirectHostKey(target) == i.primaryAuthority {
+			_, _ = i.database.db.Exec("DELETE FROM mapped_sessions WHERE id=?", mapped.id)
+		}
+		if claims.Kind == dynamicCapabilityKindManifest && resp.StatusCode == http.StatusOK {
+			payload, e := readDynamicStructuredBody(resp, 32<<20)
+			if e != nil || strings.Contains(string(payload), mapped.upstream) {
+				err = errViewerAuth
+			} else {
+				installDynamicStructuredBody(resp, payload)
+			}
 		}
 	}
 	if errors.Is(err, errDynamicCapabilityExpiredDuringUse) {

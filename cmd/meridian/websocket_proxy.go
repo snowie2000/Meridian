@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -69,6 +70,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 		return
 	}
 	defer upstreamConn.Close()
+	if requestViewer(r) != nil {
+		stop := context.AfterFunc(r.Context(), func() { _ = clientConn.Close(); _ = upstreamConn.Close() })
+		defer stop()
+	}
 
 	// Send upgrade request to upstream
 	if err := upstreamConn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -136,6 +141,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 		log.Printf("[WS] upstream refused upgrade: status %d", resp.StatusCode)
 		writeWebSocketGatewayError(clientConn)
 		return
+	}
+	if v := requestViewer(r); v != nil {
+		scrubViewerHeaders(resp.Header, v)
 	}
 	stripPanelSessionSetCookies(resp.Header)
 	prefixPathIngressSetCookies(resp.Header, inst.Site.PathPrefix, target.Path)

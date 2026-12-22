@@ -47,9 +47,12 @@ type dynamicOutboundContext struct {
 }
 
 func (outbound dynamicOutboundContext) Value(key any) any {
-	// Preserve only Meridian's internal PlaybackInfo learning base across a
-	// dynamic hop. All caller-provided context values remain isolated.
+	// Preserve Meridian's internal playback, session and backend state across
+	// dynamic hops. Caller-provided context values remain isolated.
 	if _, ok := key.(dynamicPlaybackInfoBaseContextKey); ok {
+		return outbound.Context.Value(key)
+	}
+	if _, ok := key.(viewerContextKey); ok {
 		return outbound.Context.Value(key)
 	}
 	if _, ok := key.(backendAddressContextKey); ok {
@@ -479,6 +482,7 @@ type dynamicCapabilityHeaderClaim struct {
 }
 
 type dynamicCapabilityClaims struct {
+	ViewerSession   int64                          `json:"vs,omitempty"`
 	Version         int                            `json:"v"`
 	SiteID          int64                          `json:"s"`
 	PolicyRevision  int64                          `json:"r"`

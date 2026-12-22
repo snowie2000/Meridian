@@ -1486,7 +1486,9 @@ async function showSiteModal(site) {
 	  <details class="form-group site-form-wide site-accounts-module" id="m-account-options" ${modalAccounts.length ? 'open' : ''}>
 	    <summary>站点账号 <span class="site-account-count" id="m-account-count"></span></summary>
 	    <div class="site-accounts-body">
-	      <div id="m-account-list" class="site-account-list"></div>
+	      ${isEdit ? `<div class="viewer-row"><span>账号映射 · ${site.account_mapping_enabled ? (site.allow_direct_emby_login ? '允许原始登录' : '仅 Meridian 登录') : '未启用'}</span>
+          <button type="button" class="btn-ghost" id="m-viewer-settings">管理账号映射</button></div>` : ''}
+          <div id="m-account-list" class="site-account-list"></div>
 	      <div class="site-account-form">
 	        <input type="hidden" id="m-account-id">
 	        <div class="site-account-fields">
@@ -1690,6 +1692,12 @@ async function showSiteModal(site) {
   };
 
   const accountList = document.getElementById('m-account-list');
+  const mappingButton = document.getElementById('m-viewer-settings');
+  if (mappingButton) mappingButton.onclick = () => {
+    if (!confirm('将离开站点编辑，未保存的修改会丢失。继续吗？')) return;
+    closeModal();
+    openViewerSite(site.id);
+  };
   const accountCount = document.getElementById('m-account-count');
   const accountFormIDs = ['m-account-id', 'm-account-name', 'm-account-username', 'm-account-password', 'm-account-security', 'm-account-expires', 'm-account-reminder', 'm-account-note'];
   let accountFormOriginal = null;
@@ -2424,7 +2432,8 @@ async function showSiteModal(site) {
       }
       // A user may close this editor and open another while the request runs.
       if (document.getElementById('m-submit') === submitButton) closeModal();
-      loadSites();
+      if (Router.current === 'viewers') renderViewers();
+      else loadSites();
     } catch (e) {
       Toast.error(e.message);
     } finally {

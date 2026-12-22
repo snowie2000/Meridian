@@ -435,6 +435,10 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 	if len(parts) > 1 {
 		action = parts[1]
 	}
+	if action == "mappings" {
+		a.handleSiteMappings(w, r, id)
+		return
+	}
 	if strings.HasPrefix(action, "accounts") {
 		tail := strings.TrimPrefix(action, "accounts")
 		if tail == "" || strings.HasPrefix(tail, "/") {
