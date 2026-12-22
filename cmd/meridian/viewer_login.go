@@ -48,14 +48,19 @@ func (g viewerGateway) lookup(username string) (viewerLogin, error) {
 	return v, err
 }
 
+// Viewer names are reserved globally, including disabled and unassigned accounts.
+// Only a successful empty lookup allows bypassing Meridian's login parser.
+func (g viewerGateway) noViewers(r *http.Request) bool {
+	var empty bool
+	err := g.db.db.QueryRowContext(r.Context(), "SELECT NOT EXISTS(SELECT 1 FROM meridian_accounts)").Scan(&empty)
+	return err == nil && empty
+}
+
 func (g viewerGateway) login(w http.ResponseWriter, r *http.Request, direct bool) (*http.Request, bool) {
-	fail := func() (*http.Request, bool) { http.Error(w, "Invalid username or password", 401); return nil, false }
-	client := requestClientKey(r, g.instance.trustedProxies)
-	limiter := g.db.viewers.limiter
-	if ok, _ := limiter.allow(client, time.Now()); !ok {
-		http.Error(w, "Too many attempts", 429)
-		return nil, false
+	if direct && g.noViewers(r) {
+		return r, true
 	}
+	fail := func() (*http.Request, bool) { http.Error(w, "Invalid username or password", 401); return nil, false }
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil || r.Method != "POST" {
 		return fail()
@@ -84,6 +89,13 @@ func (g viewerGateway) login(w http.ResponseWriter, r *http.Request, direct bool
 	if errors.Is(err, sql.ErrNoRows) && direct {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		return r, true
+	}
+	// Emby enforces its own lockout policy for direct logins.
+	client := requestClientKey(r, g.instance.trustedProxies)
+	limiter := g.db.viewers.limiter
+	if ok, _ := limiter.allow(client, time.Now()); !ok {
+		http.Error(w, "Too many attempts", 429)
+		return nil, false
 	}
 	if len(in.Pw) > 72 || err != nil || bcrypt.CompareHashAndPassword([]byte(v.hash), []byte(in.Pw)) != nil || v.Account == 0 {
 		if errors.Is(err, sql.ErrNoRows) {

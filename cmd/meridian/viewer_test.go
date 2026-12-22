@@ -23,6 +23,10 @@ func TestViewerLoginProxy(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch viewerPath(r.URL.Path) {
 		case "/users/authenticatebyname":
+			if r.URL.Query().Get("Username") == "real" && r.URL.Query().Get("Pw") == "real-password" {
+				_, _ = w.Write([]byte(`{"AccessToken":"ordinary-token"}`))
+				return
+			}
 			var login struct{ Username, Pw string }
 			if json.NewDecoder(r.Body).Decode(&login) != nil {
 				t.Error("bad login body")
@@ -94,9 +98,11 @@ func TestViewerLoginProxy(t *testing.T) {
 	}
 	defer app.pm.StopSite(site.ID)
 	handler := app.pm.proxies[site.ID].handler
+	clientAddr := "192.0.2.1:1234"
 	call := func(method, path, body, token string, status int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = clientAddr
 		req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="App", Device="TV", DeviceId="device", Version="1"`)
 		if token != "" {
 			req.Header.Set("X-Emby-Token", token)
@@ -142,7 +148,23 @@ func TestViewerLoginProxy(t *testing.T) {
 	const base = "/api/meridian-accounts"
 	route := fmt.Sprintf("/api/sites/%d/mappings", site.ID)
 	admin("PUT", route, `{"account_mapping_enabled":true}`)
+	// Failed direct attempts while mapping-only must not lock out Emby once
+	// the admin enables direct login, even before the first viewer exists.
+	for i := 0; i < maxLoginFailures; i++ {
+		call("POST", login, ordinary, "", 401)
+	}
+	admin("PUT", route, `{"account_mapping_enabled":true,"allow_direct_emby_login":true}`)
+	if got := call("POST", login, ordinary, "", 200); !strings.Contains(got, "ordinary-token") {
+		t.Fatal("direct login did not return the Emby token")
+	}
+	call("GET", "/Users/Me", "", "ordinary-token", 200)
+	call("POST", login+"?Username=real&Pw=real-password", "", "", 200)
 	admin("POST", base, `{"username":"alice","password":"viewer-password"}`)
+	// After the first account is created, only Meridian names remain rate limited.
+	call("POST", login, ordinary, "", 200)
+	call("POST", login, viewerLogin, "", 429)
+	clientAddr = "192.0.2.2:1234"
+	admin("PUT", route, `{"account_mapping_enabled":true}`)
 	admin("POST", base, `{"username":"bob","password":"viewer-password"}`)
 	call("POST", login, viewerLogin, "", 401)
 	for _, id := range []int{1, 2} {

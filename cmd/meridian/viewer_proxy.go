@@ -191,6 +191,9 @@ func (g viewerGateway) authorize(w http.ResponseWriter, r *http.Request, cancel 
 	}
 	auth, err := readViewerAuth(r)
 	if err != nil {
+		if policy.Direct && g.noViewers(r) {
+			return r, true
+		}
 		return deny()
 	}
 	if !strings.HasPrefix(auth.token, viewerTokenPrefix) {
