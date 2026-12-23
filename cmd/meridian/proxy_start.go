@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -524,7 +525,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	var listener net.Listener
 	var server *http.Server
 	if ingressUsesPort(site.IngressMode) {
-		listenAddr := fmt.Sprintf(":%d", site.ListenPort)
+		listenAddr := fmt.Sprintf("%s:%d", os.Getenv("PROXY_BIND_ADDR"), site.ListenPort)
 		listener, err = net.Listen("tcp", listenAddr)
 		if err != nil {
 			return fmt.Errorf("listen %s: %w", listenAddr, err)
