@@ -21,6 +21,31 @@ func TestViewerLoginProxy(t *testing.T) {
 	t.Cleanup(func() { jwtSecretEphemeral = old })
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if mode := r.Header.Get("X-Test-Account"); mode != "" {
+			if strings.Contains(r.URL.RawQuery+fmt.Sprint(r.Header), viewerTokenPrefix) {
+				t.Error("Meridian credential reached upstream")
+			}
+			if r.URL.Query().Get("format") != "json" {
+				t.Error("lost request parameters")
+			}
+			if mode == "discovery" {
+				if r.Header.Get("X-Emby-Token") != "" || r.Header.Get("Cookie") != "" || r.URL.Query().Get("api_key") != "" {
+					t.Error("discovery forwarded stale credentials")
+				}
+			} else {
+				want := "ordinary-token"
+				if mode == "mapped" {
+					want = "private-token"
+				}
+				if r.Header.Get("X-Emby-Token") != want {
+					t.Errorf("%s %s received incorrect %s credentials", r.Method, r.URL.Path, mode)
+					w.WriteHeader(401)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{"Id":"u1","Name":"real"}`))
+			return
+		}
 		switch viewerPath(r.URL.Path) {
 		case "/users/authenticatebyname":
 			if r.URL.Query().Get("Username") == "real" && r.URL.Query().Get("Pw") == "real-password" {
@@ -99,11 +124,14 @@ func TestViewerLoginProxy(t *testing.T) {
 	defer app.pm.StopSite(site.ID)
 	handler := app.pm.proxies[site.ID].handler
 	clientAddr := "192.0.2.1:1234"
+	const quoted = `MediaBrowser Client="App", Device="TV", DeviceId="device", Version="1"`
+	const yamby = "Emby Client=Yamby, Device=Android TV, DeviceId=device, Version=1"
+	authorization := quoted
 	call := func(method, path, body, token string, status int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.RemoteAddr = clientAddr
-		req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="App", Device="TV", DeviceId="device", Version="1"`)
+		req.Header.Set("X-Emby-Authorization", authorization)
 		if token != "" {
 			req.Header.Set("X-Emby-Token", token)
 		}
@@ -137,6 +165,50 @@ func TestViewerLoginProxy(t *testing.T) {
 	const login = "/emby/Users/AuthenticateByName"
 	const ordinary = `{"Username":"ordinary","Pw":"pw"}`
 	const viewerLogin = `{"Username":"alice","Pw":"viewer-password"}`
+	checkEndpoints := func(mode, token string) {
+		t.Helper()
+		for _, endpoint := range []string{
+			"GET /System/Info/Public", "HEAD /emby/system/info/public/", "GET /System/Ping",
+			"HEAD /System/Ping", "POST /emby/System/Ping",
+			"GET /System/Info", "GET /System/Endpoint", "GET /Users/Me", "GET /emby/Users/u1",
+			"GET /Users/u1/Views", "GET /Users/u1/Items", "GET /Items/1/Images/Primary",
+			"GET /Shows/NextUp", "GET /Search/Hints", "GET /Sessions",
+			"POST /Sessions/Capabilities/Full", "POST /Sessions/Playing", "POST /Sessions/Playing/Progress",
+			"POST /Sessions/Playing/Stopped", "POST /Items/1/PlaybackInfo", "GET /Videos/1/master.m3u8",
+			"POST /Users/u1/FavoriteItems/1", "DELETE /Users/u1/PlayedItems/1",
+			"POST /Users/u1/TypedSettings/key", "DELETE /Users/u1/RecentlySearched",
+			"DELETE /Users/u1/TrackSelections/Audio",
+		} {
+			method, path, _ := strings.Cut(endpoint, " ")
+			public := strings.HasSuffix(viewerPath(path), "/public") || viewerPath(path) == "/system/ping"
+			if mode == "discovery" && !public {
+				continue
+			}
+			req := httptest.NewRequest(method, path+"?format=json", nil)
+			req.Header.Set("X-Emby-Authorization", yamby)
+			req.Header.Set("X-Emby-Token", token)
+			req.Header.Set("X-Test-Account", mode)
+			if mode == "discovery" || (mode == "mapped" && public) {
+				req.Header.Set("X-Test-Account", "discovery")
+				req.Header.Set("Cookie", "stale=value")
+				req.URL.RawQuery += "&api_key=" + token
+			}
+			if mode == "direct" {
+				req.Header.Set("Authorization", "Basic opaque")
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if mode == "direct" && path == "/Videos/1/master.m3u8" {
+				if rr.Code != http.StatusTemporaryRedirect || !strings.HasPrefix(rr.Header().Get("Location"), origin.URL+path) {
+					t.Errorf("direct playback did not redirect to the configured origin: %d", rr.Code)
+				}
+				continue
+			}
+			if rr.Code != 200 {
+				t.Errorf("%s %s returned %d", mode, endpoint, rr.Code)
+			}
+		}
+	}
 	call("POST", login, ordinary, "", 200)
 	if err = d.setViewerPolicy(site.ID, viewerPolicy{true, false}); err == nil {
 		t.Fatal("enabled without credentials")
@@ -160,6 +232,13 @@ func TestViewerLoginProxy(t *testing.T) {
 	call("GET", "/Users/Me", "", "ordinary-token", 200)
 	call("POST", login+"?Username=real&Pw=real-password", "", "", 200)
 	admin("POST", base, `{"username":"alice","password":"viewer-password"}`)
+	call("POST", login+"?Username=real&Pw=real-password", "", "", 200)
+	authorization = yamby
+	call("POST", login, ordinary, "", 200)
+	call("POST", login+"?Username=alice", ordinary, "", 401)
+	call("GET", "/System/Info/Public", "", "", 200)
+	call("GET", "/Users/Me", "", "ordinary-token", 200)
+	authorization = quoted
 	// After the first account is created, only Meridian names remain rate limited.
 	call("POST", login, ordinary, "", 200)
 	call("POST", login, viewerLogin, "", 429)
@@ -171,6 +250,10 @@ func TestViewerLoginProxy(t *testing.T) {
 		admin("POST", route, fmt.Sprintf(`{"viewer_id":%d,"account_id":%d}`, id, acc.ID))
 	}
 	admin("GET", route, "")
+	checkEndpoints("discovery", "mrd_expired")
+	checkEndpoints("discovery", "ordinary-token")
+	call("GET", "/System/Endpoint", "", "ordinary-token", 401)
+	call("GET", "/System/Info", "", "mrd_expired", 401)
 	call("GET", "/System/Info/Public", "", "", 200)
 	call("GET", "/Users/Me", "", "private-token", 401)
 	call("GET", "/Users/Me?api_key=private-token", "", "", 401)
@@ -191,7 +274,20 @@ func TestViewerLoginProxy(t *testing.T) {
 		}
 		return response.AccessToken
 	}
+	authorization = yamby
+	call("GET", "/Users/Me", "", "ordinary-token", 401)
 	alice := signIn(viewerLogin)
+	checkEndpoints("mapped", alice)
+	call("GET", "/Users/Me?api_key=%6Drd_"+strings.TrimPrefix(alice, viewerTokenPrefix), "", "", 200)
+	call("GET", "/Users/Me?api_key=mrd_expired", "", "", 401)
+	authorization = yamby + ", Token=" + alice
+	call("GET", "/Users/Me", "", "", 200)
+	call("GET", "/Users/Me", "", "other-token", 401)
+	authorization = `Client=Yamby, Device="Android, TV", Token=` + alice
+	call("GET", "/Users/Me", "", "", 200)
+	authorization = `MediaBrowser Client="App, Token=` + alice
+	call("GET", "/Users/Me", "", "", 401)
+	authorization = quoted
 	bob := signIn(strings.Replace(viewerLogin, "alice", "bob", 1))
 	if alice == bob {
 		t.Fatal("shared client token")
@@ -239,11 +335,17 @@ func TestViewerLoginProxy(t *testing.T) {
 	}
 	call("GET", "/Users/Me", "", bob, 401)
 	admin("PUT", route, `{"account_mapping_enabled":true,"allow_direct_emby_login":true}`)
+	checkEndpoints("direct", "ordinary-token")
+	checkEndpoints("discovery", "mrd_expired")
 	call("POST", login, ordinary, "", 200)
 	call("POST", login, `{"Username":"alice","Pw":"wrong"}`, "", 401)
 	call("GET", "/Users/Me", "", "ordinary-token", 200)
 	admin("POST", route, fmt.Sprintf(`{"viewer_id":1,"account_id":%d}`, acc.ID))
 	alice = signIn(viewerLogin)
+	checkEndpoints("mapped", alice)
+	call("GET", "/Users/Me?X-Emby-Authorization=Emby%20Token%3D"+alice, "", "", 200)
+	call("GET", "/Users/Me?api_key=%6Drd_"+strings.TrimPrefix(alice, viewerTokenPrefix), "", "", 200)
+	call("GET", "/Users/Me?api_key=mrd_expired", "", "", 401)
 	call("POST", "/Sessions/Logout", "", alice, 200)
 	call("GET", "/Users/Me", "", alice, 401)
 	alice = signIn(viewerLogin)

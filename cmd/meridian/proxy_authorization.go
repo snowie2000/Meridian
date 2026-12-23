@@ -25,6 +25,12 @@ func isEmbyAuthToken(value byte) bool {
 }
 
 func parseEmbyAuthorizationAttributes(value string, offset int) ([]embyAuthAttribute, bool) {
+	return parseEmbyAttributes(value, offset, false)
+}
+
+// Only the inbound viewer gateway accepts bare values. Keep redirect credential
+// stripping and UA rewriting strict when handling noncanonical headers.
+func parseEmbyAttributes(value string, offset int, allowBare bool) ([]embyAuthAttribute, bool) {
 	attributes := make([]embyAuthAttribute, 0, 4)
 	for {
 		for offset < len(value) && isEmbyAuthWhitespace(value[offset]) {
@@ -48,28 +54,41 @@ func parseEmbyAuthorizationAttributes(value string, offset int) ([]embyAuthAttri
 		for offset < len(value) && isEmbyAuthWhitespace(value[offset]) {
 			offset++
 		}
-		if offset >= len(value) || value[offset] != '"' {
+		quoted := offset < len(value) && value[offset] == '"'
+		if quoted {
+			offset++
+		} else if !allowBare {
 			return nil, false
 		}
-		offset++
 		valueStart := offset
-		for offset < len(value) && value[offset] != '"' {
-			if value[offset] == '\\' || value[offset] < 0x20 || value[offset] == 0x7f {
+		for offset < len(value) {
+			c := value[offset]
+			if (quoted && c == '"') || (!quoted && c == ',') {
+				break
+			}
+			if c == '"' || c == '\\' || c < 0x20 || c == 0x7f {
 				return nil, false
 			}
 			offset++
 		}
-		if offset >= len(value) {
-			return nil, false
+		valueEnd := offset
+		if quoted {
+			if offset == len(value) {
+				return nil, false
+			}
+			offset++
+		} else {
+			for valueEnd > valueStart && isEmbyAuthWhitespace(value[valueEnd-1]) {
+				valueEnd--
+			}
 		}
 		attributes = append(attributes, embyAuthAttribute{
 			name:       name,
 			attrStart:  nameStart,
-			attrEnd:    offset + 1,
+			attrEnd:    offset,
 			valueStart: valueStart,
-			valueEnd:   offset,
+			valueEnd:   valueEnd,
 		})
-		offset++
 		for offset < len(value) && isEmbyAuthWhitespace(value[offset]) {
 			offset++
 		}

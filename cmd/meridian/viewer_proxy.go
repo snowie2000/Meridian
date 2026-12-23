@@ -17,6 +17,48 @@ type viewerAuth struct {
 
 var errViewerAuth = errors.New("invalid viewer authorization")
 
+var viewerCredentialHeaders = []string{
+	"Authorization", "X-Emby-Authorization", "X-Api-Key", "X-MediaBrowser-Token", "X-Emby-Token",
+}
+
+// Direct Emby requests use the ordinary proxy, including client-specific
+// authorization formats. Inspect all carriers before skipping viewer validation.
+func carriesViewerToken(r *http.Request) bool {
+	for _, name := range viewerCredentialHeaders {
+		for _, value := range r.Header.Values(name) {
+			if strings.Contains(value, viewerTokenPrefix) {
+				return true
+			}
+		}
+	}
+	query := r.URL.RawQuery
+	if strings.Contains(query, "%") {
+		decoded, err := url.QueryUnescape(query)
+		if err != nil {
+			return true
+		}
+		query = decoded
+	}
+	return strings.Contains(query, viewerTokenPrefix)
+}
+
+func clearViewerCredentials(h http.Header) {
+	for _, name := range viewerCredentialHeaders {
+		h.Del(name)
+	}
+	h.Del("Cookie")
+	h.Del("X-HTTP-Method-Override")
+	h.Del("X-Method-Override")
+}
+
+func viewerTokenParameter(name string) bool {
+	switch strings.ToLower(name) {
+	case "api_key", "apikey", "access_token", "token", "x-emby-token", "x-mediabrowser-token":
+		return true
+	}
+	return false
+}
+
 func (a *viewerAuth) addToken(value string) error {
 	if value != "" && a.token != "" && a.token != value {
 		return errViewerAuth
@@ -38,18 +80,21 @@ func readViewerAuth(r *http.Request) (viewerAuth, error) {
 		return a, errViewerAuth
 	}
 	a.query = q
+	var queryAuthorization []string
 	for k, vs := range q {
-		switch strings.ToLower(k) {
-		case "api_key", "apikey", "access_token", "token", "x-emby-token", "x-mediabrowser-token":
+		switch {
+		case viewerTokenParameter(k):
 			for _, v := range vs {
 				if a.addToken(v) != nil {
 					return a, errViewerAuth
 				}
 			}
 			delete(q, k)
-		case "deviceid", "device_id":
-			a.deviceID = vs[0]
+		case strings.EqualFold(k, "X-Emby-Authorization"):
+			queryAuthorization = append(queryAuthorization, vs...)
 			delete(q, k)
+		case strings.EqualFold(k, "deviceid"), strings.EqualFold(k, "device_id"):
+			a.deviceID = vs[0]
 		}
 	}
 	for _, k := range []string{"X-Emby-Token", "X-MediaBrowser-Token", "X-Api-Key"} {
@@ -60,21 +105,31 @@ func readViewerAuth(r *http.Request) (viewerAuth, error) {
 		}
 	}
 	for _, k := range []string{"Authorization", "X-Emby-Authorization"} {
-		for _, raw := range r.Header.Values(k) {
-			scheme, value, _ := strings.Cut(strings.TrimSpace(raw), " ")
+		values := r.Header.Values(k)
+		if k == "X-Emby-Authorization" && len(queryAuthorization) > 0 {
+			values = append(queryAuthorization, values...)
+		}
+		for _, raw := range values {
+			raw = strings.TrimSpace(raw)
+			scheme, value := raw, ""
+			if split := strings.IndexAny(raw, " \t"); split >= 0 {
+				scheme, value = raw[:split], strings.TrimSpace(raw[split+1:])
+			}
 			if strings.EqualFold(scheme, "Bearer") {
 				if a.addToken(value) != nil {
 					return a, errViewerAuth
 				}
 				continue
 			}
-			if !strings.EqualFold(scheme, "Emby") && !strings.EqualFold(scheme, "MediaBrowser") {
+			if k == "X-Emby-Authorization" && strings.Contains(scheme, "=") {
+				value = raw
+			} else if !strings.EqualFold(scheme, "Emby") && !strings.EqualFold(scheme, "MediaBrowser") {
 				return a, errViewerAuth
 			}
 			if value == "" {
 				continue
 			}
-			attrs, ok := parseEmbyAuthorizationAttributes(value, 0)
+			attrs, ok := parseEmbyAttributes(value, 0, true)
 			if !ok {
 				return a, errViewerAuth
 			}
@@ -144,7 +199,7 @@ func viewerPath(p string) string {
 
 func publicViewerPath(p string) bool {
 	switch p {
-	case "/", "/web", "/system/info/public", "/system/ping", "/branding/configuration", "/branding/css", "/favicon.ico", "/manifest.json":
+	case "/", "/web", "/branding/configuration", "/branding/css", "/favicon.ico", "/manifest.json":
 		return true
 	}
 	return strings.HasPrefix(p, "/web/")
@@ -163,7 +218,8 @@ func restrictedViewerPath(p, method string) bool {
 			return true
 		}
 		switch parts[3] {
-		case "items", "favoriteitems", "playeditems", "configuration", "preferences", "ratings":
+		case "items", "favoriteitems", "playeditems", "configuration", "preferences", "ratings",
+			"recentlysearched", "trackselections", "typedsettings":
 			return false
 		}
 		return true
@@ -178,10 +234,14 @@ func (g viewerGateway) authorize(w http.ResponseWriter, r *http.Request, cancel 
 	}
 	deny := func() (*http.Request, bool) { http.Error(w, "Authentication required", 401); return nil, false }
 	p := viewerPath(r.URL.Path)
+	login := p == "/users/authenticatebyname" && r.Method == "POST"
+	if policy.Direct && !login && !carriesViewerToken(r) {
+		return r, true
+	}
 	if strings.ContainsAny(r.URL.Path, "\\%;\x00") || strings.Contains("/"+r.URL.Path+"/", "/../") {
 		return deny()
 	}
-	if p == "/users/authenticatebyname" && r.Method == "POST" {
+	if login {
 		return g.login(w, r, policy.Direct)
 	}
 	if r.Method == "OPTIONS" && !policy.Direct {
@@ -189,11 +249,33 @@ func (g viewerGateway) authorize(w http.ResponseWriter, r *http.Request, cancel 
 		w.WriteHeader(204)
 		return nil, false
 	}
-	auth, err := readViewerAuth(r)
-	if err != nil {
-		if policy.Direct && g.noViewers(r) {
+	// Clients probe the server before signing in, often with credentials from
+	// an earlier session. Discovery must not depend on a valid session.
+	if !hasUpgradeIntent(r) {
+		read := r.Method == http.MethodGet || r.Method == http.MethodHead
+		if read && p == "/users/public" && !policy.Direct {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("[]"))
+			}
+			return nil, false
+		}
+		if (read && p == "/system/info/public") || (p == "/system/ping" && (read || r.Method == http.MethodPost)) {
+			r = r.Clone(r.Context())
+			clearViewerCredentials(r.Header)
+			query := r.URL.Query()
+			for name := range query {
+				if viewerTokenParameter(name) || strings.EqualFold(name, "X-Emby-Authorization") {
+					query.Del(name)
+				}
+			}
+			r.URL.RawQuery = query.Encode()
 			return r, true
 		}
+	}
+	auth, err := readViewerAuth(r)
+	if err != nil {
 		return deny()
 	}
 	if !strings.HasPrefix(auth.token, viewerTokenPrefix) {
@@ -202,11 +284,6 @@ func (g viewerGateway) authorize(w http.ResponseWriter, r *http.Request, cancel 
 		}
 		if auth.token != "" || hasUpgradeIntent(r) || (r.Method != "GET" && r.Method != "HEAD") {
 			return deny()
-		}
-		if p == "/users/public" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("[]"))
-			return nil, false
 		}
 		if !publicViewerPath(p) {
 			return deny()
@@ -228,14 +305,14 @@ func (g viewerGateway) authorize(w http.ResponseWriter, r *http.Request, cancel 
 		}
 	}
 	r = r.Clone(context.WithValue(r.Context(), viewerContextKey{}, s))
-	for _, key := range []string{"Cookie", "Authorization", "X-Emby-Authorization", "X-Api-Key", "X-MediaBrowser-Token", "X-Emby-Token", "X-HTTP-Method-Override", "X-Method-Override"} {
-		r.Header.Del(key)
-	}
+	clearViewerCredentials(r.Header)
 	r.Header.Set("X-Emby-Authorization", auth.identity(s.deviceID))
 	r.Header.Set("X-Emby-Token", s.upstream)
 	r.Header.Set("Accept-Encoding", "identity")
-	if auth.deviceID != "" {
-		auth.query.Set("DeviceId", s.deviceID)
+	for key := range auth.query {
+		if strings.EqualFold(key, "DeviceId") || strings.EqualFold(key, "device_id") || strings.EqualFold(key, "X-Emby-Device-Id") {
+			auth.query.Set(key, s.deviceID)
+		}
 	}
 	if hasUpgradeIntent(r) {
 		auth.query.Set("api_key", s.upstream)

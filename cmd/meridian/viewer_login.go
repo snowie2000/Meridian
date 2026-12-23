@@ -56,6 +56,36 @@ func (g viewerGateway) noViewers(r *http.Request) bool {
 	return err == nil && empty
 }
 
+type viewerCredentials struct {
+	Username string
+	Pw       string
+}
+
+// Some clients split credentials between form fields and the URL query.
+// Reject conflicting identities before deciding whether to pass through.
+func (in *viewerCredentials) merge(raw string) error {
+	fields, err := url.ParseQuery(raw)
+	if err != nil {
+		return errViewerAuth
+	}
+	for key, values := range fields {
+		var field *string
+		switch strings.ToLower(key) {
+		case "username":
+			field = &in.Username
+		case "pw":
+			field = &in.Pw
+		default:
+			continue
+		}
+		if len(values) != 1 || (*field != "" && *field != values[0]) {
+			return errViewerAuth
+		}
+		*field = values[0]
+	}
+	return nil
+}
+
 func (g viewerGateway) login(w http.ResponseWriter, r *http.Request, direct bool) (*http.Request, bool) {
 	if direct && g.noViewers(r) {
 		return r, true
@@ -65,24 +95,17 @@ func (g viewerGateway) login(w http.ResponseWriter, r *http.Request, direct bool
 	if err != nil || r.Method != "POST" {
 		return fail()
 	}
-	var in struct {
-		Username string
-		Pw       string
-	}
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-		fields, e := url.ParseQuery(string(body))
-		if e != nil {
+	var in viewerCredentials
+	if len(bytes.TrimSpace(body)) != 0 {
+		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded") {
+			if in.merge(string(body)) != nil {
+				return fail()
+			}
+		} else if json.Unmarshal(body, &in) != nil {
 			return fail()
 		}
-		for k, v := range fields {
-			if strings.EqualFold(k, "username") {
-				in.Username = v[0]
-			}
-			if strings.EqualFold(k, "pw") {
-				in.Pw = v[0]
-			}
-		}
-	} else if json.Unmarshal(body, &in) != nil {
+	}
+	if in.merge(r.URL.RawQuery) != nil {
 		return fail()
 	}
 	v, err := g.lookup(strings.TrimSpace(in.Username))
